@@ -51,9 +51,10 @@ ACCELERATOR_REGEX = re.compile(
 # KDE/Qt and LibreOffice put & or ~ inside a word (Sa&ve, E~xit).
 MID_WORD_AMP_TILDE_REGEX = re.compile(r"(?<=[^\W\d_])(?:~|&" + NOT_ENTITY + r")(?=[^\W\d_])")
 # GTK puts _ inside a word (Pre_ferences, S_ave All, Co_py, Save a_s...). Match only a purely
-# alphabetic token not adjacent to dots/paths/hyphens, and skip ALL_CAPS constants (MAX_SIZE).
+# alphabetic token not adjacent to dots/paths/hyphens or format placeholders ({var}, %(var)s, $var),
+# and skip ALL_CAPS constants (MAX_SIZE).
 MID_WORD_UNDERSCORE_REGEX = re.compile(
-    r"(?<!\w)(?<!\w\.)(?<![/\\:-])([^\W\d_]+)_([^\W\d_]+)(?!\w)(?!\.\w)(?![/\\:-])"
+    r"(?<!\w)(?<!\w\.)(?<!%\()(?<![/\\:${}-])([^\W\d_]+)_([^\W\d_]+)(?!\w)(?!\.\w)(?![/\\:}-])"
 )
 
 

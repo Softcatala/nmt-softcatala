@@ -40,7 +40,8 @@ class TestModelToPo(unittest.TestCase):
                      "Fish &amp; chips", "Rock&Roll&Blues", "Use ``_a_b`` here",
                      "__init__", "_private_member", "AT&amp;T", "Area &sup2;", "&#x27;quoted&#39;",
                      "MAX_SIZE", "file_name.txt", "https://example.org/a_b",
-                     "Set foo_bar and baz_qux"]:
+                     "Set foo_bar and baz_qux", "Save {file_name}", "Open %(file_name)s",
+                     "Export ${output_dir}", "Check $my_var"]:
             self.assertEqual(text, _clean_string(text), text)
 
     def test_clean_string_skips_code_spans(self):
