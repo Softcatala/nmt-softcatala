@@ -39,8 +39,8 @@ class PreserveMarkup():
 
     TAG = "{87719"
     # Strict HTML/XML tags and comments so comparison operators (< b, wait. When c >) are never matched.
-    # Attributes without a value (<input disabled>) are only accepted when they cannot be prose:
-    # next to a quoted attribute, HTML boolean attributes, or hyphenated names (data-toggle).
+    # Attributes without a value (<input disabled>) are only accepted for HTML boolean attributes
+    # or hyphenated names (data-toggle, v-cloak), preventing prose between < and > from matching.
     _ATTR_VALUE = r"\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+)"
     _BOOLEAN_ATTR = (
         r"(?i:allowfullscreen|async|autofocus|autoplay|checked|controls|default|defer|disabled|download"
@@ -49,13 +49,13 @@ class PreserveMarkup():
     )
     HTML_TAG_REGEX = re.compile(
         r"<!--.*?-->"
-        r"|<![A-Za-z\[][^<>]*>"  # <!DOCTYPE html>, <![CDATA[...]]>
+        r"|<!\[CDATA\[.*?\]\]>"
+        r"|<![A-Za-z][^<>]*>"  # <!DOCTYPE html>
         r"|<\?[A-Za-z].*?\?>"
         r"|<%.*?%>"
         r"|<(?:(?:https?|ftp)://|mailto:)[^\s<>]+>|<[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+>"  # autolinks
         r"|</[A-Za-z][A-Za-z0-9:_-]*\s*>"
-        r"|<[A-Za-z][A-Za-z0-9:_-]*(?=\s[^<>]*=\s*[\"'])(?:\s+[^\s\"'<>/=]+(?:" + _ATTR_VALUE + r")?)*\s*/?>"
-        r"|<[A-Za-z][A-Za-z0-9:_-]*(?:\s+(?:[A-Za-z_:][A-Za-z0-9:._-]*" + _ATTR_VALUE
+        r"|<[A-Za-z][A-Za-z0-9:_-]*(?:\s+(?:[@:A-Za-z_][A-Za-z0-9:._-]*" + _ATTR_VALUE
         + r"|" + _BOOLEAN_ATTR + r"|[A-Za-z]+-[A-Za-z0-9-]+(?=[\s/>])))*\s*/?>"
     )
     # Inline code spans: require non-whitespace right inside delimiters and non-ASCII-alnum

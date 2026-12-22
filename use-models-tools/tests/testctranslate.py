@@ -158,6 +158,30 @@ class TestCTranslate(unittest.TestCase):
         self.assertNotIn("87719", translated)
         self.assertEqual("Watch out", translated)
 
+    def test_translate_batch_keeps_surviving_markup_when_one_tag_dropped_cleanly(self):
+        class DropOneTagMock:
+            def __init__(self):
+                self.calls = 0
+
+            def translate_batch(self, source, **kwargs):
+                self.calls += 1
+                out = []
+                for tokens in source:
+                    text = "".join(tokens).replace("▁", " ").strip()
+                    # Drop marker 3 (</i>) cleanly without leaving corrupted marker digits.
+                    text = text.replace("{877193", "")
+                    out.append([{"tokens": ["▁" + text]}])
+                return out
+
+        mock = DropOneTagMock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        translated = ctranslate.translate_parallel("Click <b>Save</b> and <i>close</i> ``my_var``.")
+        self.assertEqual(1, mock.calls)
+        self.assertIn("<b>", translated)
+        self.assertIn("</b>", translated)
+        self.assertIn("<i>", translated)
+        self.assertIn("``my_var``", translated)
+
     def test_languages(self):
         ctranslate = CTranslate("tests/data/", "cat-eng", translator = CTranslate2Mock())
 
@@ -173,7 +197,8 @@ class TestCTranslate(unittest.TestCase):
         ctranslate.tokenizer.is_unknown = lambda char: char in "`´"
         self.assertEqual("Don't stop, it isn't \"it's\".",
                          ctranslate._normalize_input_string('Don`t stop, it isn´t "it`s".'))
-        for text in ["Run `make install` now.", "Several `make`s ran.", "Select `Save' and ``Close''."]:
+        for text in ["Run `make install` now.", "Several `make`s ran.", "Select `Save' and ``Close''.",
+                     "Use foo_bar`baz and a/b`c."]:
             self.assertEqual(text, ctranslate._normalize_input_string(text))
 
 if __name__ == '__main__':

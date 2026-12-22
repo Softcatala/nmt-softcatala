@@ -47,9 +47,11 @@ class CTranslate():
         '…': '...',
         '¿': '', '¡': '',
     }
-    # Backtick or acute accent typed as an apostrophe (Don`t, l´hora): the only one in its word,
-    # so `make`s is not affected.
-    APOSTROPHE_REGEX = re.compile(r"(?<![^\s])([^\s`´]*[^\W\d_])([`´])(?=[^\W\d_][^\s`´]*(?!\S))")
+    # Backtick or acute accent typed as an apostrophe (Don`t, l´hora): only inside a plain
+    # alphabetic word, so `make`s, foo_bar`baz and a/b`c are not affected.
+    APOSTROPHE_REGEX = re.compile(
+        r"(?<![^\s(\[\"'«])([^\W\d_]+)([`´])(?=[^\W\d_]+(?![^\s\])\"'».,;:!?-]))"
+    )
     # Markers for protected text; the first one made only of characters the model knows is used.
     MARKER_CANDIDATES = ["{87719", "87719"]
 
@@ -195,6 +197,14 @@ class CTranslate():
         return translated
 
 
+    def _has_corrupted_marker(self, translated, source):
+        """True if translated contains a mangled digit fragment from our marker."""
+        stem = self.marker.lstrip("{")
+        for frag in (stem, "8719", "719"):
+            if frag in translated and frag not in source:
+                return True
+        return False
+
     '''
         Translates asking CTranslate to batch / parallelize
     '''
@@ -216,7 +226,10 @@ class CTranslate():
                                                  beam_size=self.beam_size, use_vmap=self.use_vmap)
 
         batch_output = []
-        fallback_indices = []
+        structured_retry = []
+        plain_retry = []
+        structured_only = PreserveMarkup(is_unknown=None, tag=self.marker)
+
         for pos in range(0, num_sentences):
             tokenized = result[pos][0]['tokens']
             translated = self.tokenizer.detokenize(tokenized)
@@ -224,34 +237,39 @@ class CTranslate():
             if duplicated:
                 logging.warning("PreserveMarkup: duplicated markers stripped during restoration: %s", duplicated)
             if missing:
-                logging.warning("PreserveMarkup: missing markers during restoration (%s); retrying without unknown-char markers", missing)
-                fallback_indices.append(pos)
+                corrupted = self._has_corrupted_marker(translated, input_batch[pos])
+                s_markers, s_text = structured_only.create_markers_in_string(input_batch[pos])
+                if s_markers != batch_input_markers[pos]:
+                    logging.warning("PreserveMarkup: missing markers during restoration (%s); retrying without unknown-char markers", missing)
+                    structured_retry.append((pos, s_markers, s_text))
+                elif corrupted:
+                    logging.warning("PreserveMarkup: corrupted marker digits in output (%s); retrying unmarked", missing)
+                    plain_retry.append(pos)
+                else:
+                    logging.warning("PreserveMarkup: missing markers during restoration (%s); keeping surviving markup", missing)
             batch_output.append(translated)
 
-        if fallback_indices:
-            structured_only = PreserveMarkup(is_unknown=None, tag=self.marker)
-            fb_tokenized = []
-            fb_markers = []
-            for pos in fallback_indices:
-                markers, text = structured_only.create_markers_in_string(input_batch[pos])
-                # If the exact same markers were already tried (all were structured), retry unmarked.
-                if markers == batch_input_markers[pos]:
-                    markers, text = {}, input_batch[pos]
-                fb_tokenized.append(self.tokenizer.tokenize(text))
-                fb_markers.append(markers)
-
+        if structured_retry:
+            fb_tokenized = [self.tokenizer.tokenize(s_text) for _, _, s_text in structured_retry]
             fb_result = self.translator.translate_batch(fb_tokenized, return_scores=False, replace_unknowns=True,
                                                         beam_size=self.beam_size, use_vmap=self.use_vmap)
-            for idx, pos in enumerate(fallback_indices):
+            for idx, (pos, s_markers, _) in enumerate(structured_retry):
                 detok = self.tokenizer.detokenize(fb_result[idx][0]['tokens'])
-                restored, still_missing, _ = structured_only.restore_markup(detok, fb_markers[idx])
+                restored, still_missing, still_dup = structured_only.restore_markup(detok, s_markers)
+                if still_dup:
+                    logging.warning("PreserveMarkup: duplicated markers stripped on retry: %s", still_dup)
                 if not still_missing:
                     batch_output[pos] = restored
-                elif fb_markers[idx]:
-                    # Even a structured marker was corrupted; fall back to plain unmarked translation.
-                    plain = self.translator.translate_batch([self.tokenizer.tokenize(input_batch[pos])],
-                                                            return_scores=False, replace_unknowns=True,
-                                                            beam_size=self.beam_size, use_vmap=self.use_vmap)
-                    batch_output[pos] = self.tokenizer.detokenize(plain[0][0]['tokens'])
+                elif s_markers and self._has_corrupted_marker(restored, input_batch[pos]):
+                    plain_retry.append(pos)
+                elif not self._has_corrupted_marker(restored, input_batch[pos]):
+                    batch_output[pos] = restored
+
+        if plain_retry:
+            plain_tokenized = [self.tokenizer.tokenize(input_batch[pos]) for pos in plain_retry]
+            plain_result = self.translator.translate_batch(plain_tokenized, return_scores=False, replace_unknowns=True,
+                                                           beam_size=self.beam_size, use_vmap=self.use_vmap)
+            for idx, pos in enumerate(plain_retry):
+                batch_output[pos] = self.tokenizer.detokenize(plain_result[idx][0]['tokens'])
 
         return batch_output

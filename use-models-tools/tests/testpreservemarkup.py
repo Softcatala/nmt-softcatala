@@ -276,14 +276,15 @@ class TestPreserveMarkup(unittest.TestCase):
     def test_tags_with_valueless_attributes(self):
         for tag in ['<input type="checkbox" checked>', '<button disabled>', '<option value="1" selected>',
                     '<script async src="a.js">', '<INPUT DISABLED/>', '<div data-toggle>', '<p v-if="a > b" hidden>',
-                    '<button @click="go()" :class="x">', '<!DOCTYPE html>', '<?xml version="1.0"?>',
-                    '<%= name %>', '<https://example.org/a_b>', '<john_doe@example.org>']:
+                    '<button @click="go()" :class="x">', '<!DOCTYPE html>', '<![CDATA[<b>hello</b>]]>',
+                    '<?xml version="1.0"?>', '<%= name %>', '<https://example.org/a_b>', '<john_doe@example.org>']:
             with self.subTest(tag=tag):
                 protected, _ = self._protect(f"Use {tag} here.")
                 self.assertEqual([tag], protected)
 
     def test_prose_between_comparison_operators_is_not_a_tag(self):
-        for text in ["when a <b and c> d", "a<b and c>d", 'if a <b or "c" > d']:
+        for text in ["when a <b and c> d", "a<b and c>d", 'if a <b or "c" > d',
+                     'If a<b and x="1" and c>d, stop.']:
             with self.subTest(text=text):
                 self.assertEqual([], PreserveMarkup.verbatim_spans(text))
 
