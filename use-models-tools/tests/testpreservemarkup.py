@@ -294,5 +294,30 @@ class TestPreserveMarkup(unittest.TestCase):
         markers, _ = preserve_markup.create_markers_in_string(f"The family {family} is happy.")
         self.assertEqual([family], list(markers.values()))
 
+    def test_peel_edge_tags(self):
+        for text, expected in [
+                ("Save", ("", "Save", "")),
+                (" Save ", ("", " Save ", "")),
+                ("<b>Save</b>", ("<b>", "Save", "</b>")),
+                ("<p><b> Save </b></p>", ("<p><b> ", "Save", " </b></p>")),
+                ("<br/> Save", ("<br/> ", "Save", "")),
+                ("<!DOCTYPE html> Save", ("<!DOCTYPE html> ", "Save", "")),
+                ("<p>First.", ("<p>", "First.", "")),
+                ("Last.</p>", ("", "Last.", "</p>")),
+                ("<img src=\"a.png\"> Save", ("<img src=\"a.png\"> ", "Save", "")),
+                ("<br/>", ("<br/>", "", "")),
+                # The partner stays in the core, so neither tag is peeled.
+                ("<b>Save</b> now", ("", "<b>Save</b> now", "")),
+                ("Click <b>Save</b>", ("", "Click <b>Save</b>", "")),
+                ("<b>One</b> or <b>two</b>", ("", "<b>One</b> or <b>two</b>", "")),
+                ("<p><b>Save</b> now</p>", ("<p>", "<b>Save</b> now", "</p>")),
+                # Code, links and templates are part of the sentence.
+                ("`make`: run", ("", "`make`: run", "")),
+                ("See <https://example.org>", ("", "See <https://example.org>", "")),
+                ("<%= name %> left", ("", "<%= name %> left", ""))]:
+            with self.subTest(text=text):
+                self.assertEqual(expected, PreserveMarkup.peel_edge_tags(text))
+                self.assertEqual(text, "".join(PreserveMarkup.peel_edge_tags(text)))
+
 if __name__ == '__main__':
     unittest.main()

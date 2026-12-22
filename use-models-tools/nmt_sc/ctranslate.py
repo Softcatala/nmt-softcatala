@@ -215,6 +215,10 @@ class CTranslate():
 
         preserve_markup = PreserveMarkup(self.tokenizer.is_unknown, self.marker)
 
+        # Translate without the tags at the edges: the model often misplaces them or drops nearby words.
+        edges = [PreserveMarkup.peel_edge_tags(sentence) for sentence in input_batch]
+        input_batch = [core for _, core, _ in edges]
+
         num_sentences = len(input_batch)
         for pos in range(0, num_sentences):
             markers, text = preserve_markup.create_markers_in_string(input_batch[pos])
@@ -272,4 +276,6 @@ class CTranslate():
             for idx, pos in enumerate(plain_retry):
                 batch_output[pos] = self.tokenizer.detokenize(plain_result[idx][0]['tokens'])
 
-        return batch_output
+        # A sentence made only of tags has nothing to translate.
+        return [lead + (translated if core.strip() else core) + trail
+                for (lead, core, trail), translated in zip(edges, batch_output)]

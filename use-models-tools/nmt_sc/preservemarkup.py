@@ -77,6 +77,10 @@ class PreserveMarkup():
     IDENTIFIER_REGEX = re.compile(
         r"(?<![^\W_])[A-Za-z0-9._:/-]*_[A-Za-z0-9._:/-]*(?![^\W_])"
     )
+    # Tags, comments and declarations; not autolinks or templates (<%= name %>), which are content.
+    PEELABLE_TAG_REGEX = re.compile(
+        r"<(?!(?:https?|ftp)://|mailto:)(?:[!?]|(?P<close>/)?(?P<name>[A-Za-z][\w:.-]*)(?=[\s/>]))"
+    )
     _VERBATIM_REGEX = re.compile(
         f"{HTML_TAG_REGEX.pattern}|{CODE_REGEX.pattern}|{URL_REGEX.pattern}|{EMAIL_REGEX.pattern}"
     )
@@ -125,6 +129,68 @@ class PreserveMarkup():
             last = end
         parts.append(text[last:])
         return parts
+
+    @classmethod
+    def peel_edge_tags(cls, text):
+        """Split text into (leading tags, core, trailing tags), so the core can be translated alone.
+
+        A tag is peeled only if its partner is peeled too or is not in the text: in
+        <b>Save</b> now, both tags stay in the core, since the model may move them.
+        """
+        tags = []
+        partner = {}
+        unclosed = []
+        for start, end in cls.verbatim_spans(text):
+            match = cls.PEELABLE_TAG_REGEX.match(text, start, end)
+            if not match:
+                continue
+            index = len(tags)
+            tags.append((start, end))
+            name = match.group("name")
+            if not name or text[end - 2] == "/":
+                continue
+            if not match.group("close"):
+                unclosed.append((name.lower(), index))
+                continue
+            for i in range(len(unclosed) - 1, -1, -1):
+                if unclosed[i][0] == name.lower():
+                    partner[index] = unclosed[i][1]
+                    partner[unclosed[i][1]] = index
+                    del unclosed[i:]
+                    break
+
+        # Tags before index lead and from index trail on touch the edges of the text.
+        lead = 0
+        while lead < len(tags) and not text[tags[lead - 1][1] if lead else 0:tags[lead][0]].strip():
+            lead += 1
+        trail = len(tags)
+        while trail > lead and not text[tags[trail - 1][1]:tags[trail][0] if trail < len(tags) else len(text)].strip():
+            trail -= 1
+
+        def stays(index):
+            return lead <= partner.get(index, -1) < trail
+
+        changed = True
+        while changed:
+            changed = False
+            for i in range(lead):
+                if stays(i):
+                    lead, changed = i, True
+                    break
+            for i in range(len(tags) - 1, trail - 1, -1):
+                if stays(i):
+                    trail, changed = i + 1, True
+                    break
+
+        start = tags[lead - 1][1] if lead else 0
+        end = tags[trail][0] if trail < len(tags) else len(text)
+        core = text[start:end]
+        # Keep the spaces next to a peeled tag out of the core; the model would drop them.
+        if lead:
+            start += len(core) - len(core.lstrip())
+        if trail < len(tags) and core.strip():
+            end -= len(core) - len(core.rstrip())
+        return text[:start], text[start:end], text[end:]
 
     def _protected_spans(self, text):
         spans = self.verbatim_spans(text)

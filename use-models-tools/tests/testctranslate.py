@@ -201,5 +201,20 @@ class TestCTranslate(unittest.TestCase):
                      "Use foo_bar`baz and a/b`c."]:
             self.assertEqual(text, ctranslate._normalize_input_string(text))
 
+    def test_translate_batch_translates_without_edge_tags(self):
+        class RecordingMock:
+            def __init__(self):
+                self.source = []
+
+            def translate_batch(self, source, **kwargs):
+                self.source.extend("".join(tokens).replace("▁", " ").strip() for tokens in source)
+                return [[{"tokens": ["▁Desa"]}] for _ in source]
+
+        mock = RecordingMock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        self.assertEqual("<b>Desa</b>", ctranslate.translate_parallel("<b>Save</b>"))
+        self.assertEqual(["Save"], mock.source)
+        self.assertEqual("<br/>", ctranslate.translate_parallel("<br/>"))
+
 if __name__ == '__main__':
     unittest.main()

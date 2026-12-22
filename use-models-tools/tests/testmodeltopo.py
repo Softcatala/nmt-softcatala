@@ -17,7 +17,7 @@
 # Free Software Foundation, Inc., 59 Temple Place - Suite 330,
 # Boston, MA 02111-1307, USA.
 
-from nmt_sc.model_to_po import _clean_string
+from nmt_sc.model_to_po import _clean_string, _uses_underscore_accelerators
 import unittest
 
 
@@ -47,6 +47,13 @@ class TestModelToPo(unittest.TestCase):
     def test_clean_string_skips_code_spans(self):
         self.assertEqual("Use ``~/.config`` now", _clean_string("Use ``~/.config`` _now"))
 
+
+    def test_mid_word_underscore_depends_on_file(self):
+        self.assertTrue(_uses_underscore_accelerators(["Quit", "<b>_File</b>"]))
+        self.assertFalse(_uses_underscore_accelerators(
+            ["The user_id field", "__init__", "_private_member", "Use `_x` here", "&Open"]))
+        self.assertEqual("The user_id field", _clean_string("The user_id field", mid_word_underscore=False))
+        self.assertEqual("File", _clean_string("_File", mid_word_underscore=False))
 
 if __name__ == '__main__':
     unittest.main()

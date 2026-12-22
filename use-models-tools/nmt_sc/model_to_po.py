@@ -48,6 +48,7 @@ NOT_ENTITY = r"(?!(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#[xX][0-9a-fA-F]+);)"
 ACCELERATOR_REGEX = re.compile(
     r"(?:^|(?<=[\s(\[\"'«`]))(?:~(?=\w)|_(?=[^\W_]+(?!\w))|&" + NOT_ENTITY + r"(?=\w))"
 )
+LEADING_UNDERSCORE_REGEX = re.compile(r"(?:^|(?<=[\s(\[\"'«`]))_(?=[^\W_]+(?!\w))")
 # KDE/Qt and LibreOffice put & or ~ inside a word (Sa&ve, E~xit).
 MID_WORD_AMP_TILDE_REGEX = re.compile(r"(?<=[^\W\d_])(?:~|&" + NOT_ENTITY + r")(?=[^\W\d_])")
 # GTK puts _ inside a word (Pre_ferences, S_ave All, Co_py, Save a_s...). Match only a purely
@@ -58,7 +59,13 @@ MID_WORD_UNDERSCORE_REGEX = re.compile(
 )
 
 
-def _clean_string(result):
+def _uses_underscore_accelerators(texts):
+    """True if any text has a leading _ accelerator (_File), as in GTK PO files."""
+    return any(LEADING_UNDERSCORE_REGEX.search(part)
+               for text in texts for part in PreserveMarkup.split_verbatim(text)[::2])
+
+
+def _clean_string(result, mid_word_underscore=True):
     # Only accelerators are removed: tags, inline code, URLs, emails, multi-underscore
     # identifiers (my_variable_name, 24.6.x_-_PR) and HTML entities are kept intact.
     parts = PreserveMarkup.split_verbatim(result)
@@ -72,8 +79,9 @@ def _clean_string(result):
             parts[i] = MID_WORD_AMP_TILDE_REGEX.sub('', parts[i])
 
     # Strip a single mid-word GTK underscore only when the non-verbatim text contains one _ total
-    # and the token is not an ALL_CAPS constant.
-    if sum(parts[i].count('_') for i in range(0, len(parts), 2)) == 1:
+    # and the token is not an ALL_CAPS constant. Callers disable it for files without _ accelerators,
+    # where user_id is an identifier.
+    if mid_word_underscore and sum(parts[i].count('_') for i in range(0, len(parts), 2)) == 1:
         for i in range(0, len(parts), 2):
             parts[i] = MID_WORD_UNDERSCORE_REGEX.sub(
                 lambda m: m.group(0) if m.group(0).isupper() else m.group(1) + m.group(2),
@@ -132,8 +140,8 @@ def read_parameters():
     return options.model_name, options.po_file, options.translated_file,\
            options.models_path
 
-def _translate(openNMT, src_org):
-    src = _clean_string(src_org)
+def _translate(openNMT, src_org, mid_word_underscore=True):
+    src = _clean_string(src_org, mid_word_underscore)
     tgt = openNMT.translate_parallel(src)
     # Models do not return \n, add it the translated sentece to save the postediting
     if src_org.endswith("\n") and not tgt.endswith("\n"):
@@ -157,6 +165,8 @@ def main():
     print(f"{models_path} - {model_name}")
     openNMT = CTranslate(models_path, model_name)
     po_file = polib.pofile(target_filename)
+    mid_word_underscore = _uses_underscore_accelerators(
+        text for entry in po_file if not entry.obsolete for text in (entry.msgid, entry.msgid_plural))
     translated = 0
     errors = 0
     for entry in po_file:
@@ -169,12 +179,12 @@ def main():
 
         try:
             if len(entry.msgid_plural) > 0:
-                tgt = _translate(openNMT, entry.msgid)
-                tgt_plural = _translate(openNMT, entry.msgid_plural)
+                tgt = _translate(openNMT, entry.msgid, mid_word_underscore)
+                tgt_plural = _translate(openNMT, entry.msgid_plural, mid_word_underscore)
                 entry.msgstr_plural[0] = tgt
                 entry.msgstr_plural[1] = tgt_plural
             else:
-                tgt = _translate(openNMT, entry.msgid)
+                tgt = _translate(openNMT, entry.msgid, mid_word_underscore)
                 entry.msgstr = tgt
 
             translated = translated + 1
