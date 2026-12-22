@@ -79,12 +79,13 @@ def _clean_string(result, mid_word_underscore=True):
             parts[i] = MID_WORD_AMP_TILDE_REGEX.sub('', parts[i])
 
     # Strip a single mid-word GTK underscore only when the non-verbatim text contains one _ total
-    # and the token is not an ALL_CAPS constant. Callers disable it for files without _ accelerators,
-    # where user_id is an identifier.
-    if mid_word_underscore and sum(parts[i].count('_') for i in range(0, len(parts), 2)) == 1:
+    # and the token is not an ALL_CAPS constant. In files without leading _ accelerators
+    # (mid_word_underscore=False), strip it only from capitalized words: Pre_ferences, not user_id.
+    if sum(parts[i].count('_') for i in range(0, len(parts), 2)) == 1:
         for i in range(0, len(parts), 2):
             parts[i] = MID_WORD_UNDERSCORE_REGEX.sub(
-                lambda m: m.group(0) if m.group(0).isupper() else m.group(1) + m.group(2),
+                lambda m: m.group(0) if m.group(0).isupper() or not (mid_word_underscore or m.group(0)[0].isupper())
+                else m.group(1) + m.group(2),
                 parts[i],
             )
 

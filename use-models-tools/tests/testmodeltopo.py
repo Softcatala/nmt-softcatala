@@ -52,8 +52,11 @@ class TestModelToPo(unittest.TestCase):
         self.assertTrue(_uses_underscore_accelerators(["Quit", "<b>_File</b>"]))
         self.assertFalse(_uses_underscore_accelerators(
             ["The user_id field", "__init__", "_private_member", "Use `_x` here", "&Open"]))
-        self.assertEqual("The user_id field", _clean_string("The user_id field", mid_word_underscore=False))
-        self.assertEqual("File", _clean_string("_File", mid_word_underscore=False))
+        for text, expected in [("The user_id field", "The user_id field"), ("Open file_name now", "Open file_name now"),
+                               ("MAX_SIZE", "MAX_SIZE"), ("_File", "File"), ("Pre_ferences", "Preferences"),
+                               ("S_ave All", "Save All"), ("Co_py", "Copy"), ("<b>Pre_ferences</b>", "<b>Preferences</b>")]:
+            with self.subTest(text=text):
+                self.assertEqual(expected, _clean_string(text, mid_word_underscore=False))
 
 if __name__ == '__main__':
     unittest.main()
