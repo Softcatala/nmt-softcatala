@@ -19,25 +19,67 @@
 # Boston, MA 02111-1307, USA.
 
 
+import logging
 import re
+import unicodedata
 
 
 class PreserveMarkup():
     """Replaces text the model must not translate with markers, and puts it back afterwards.
 
-    Protected: HTML tags (each on its own, so the text between them is still translated),
-    inline code (``code`` and `code`) and, when an is_unknown(char) function is given, text the
-    model cannot represent: words such as my_variable or user@example.com as a whole, and any
-    other run of unknown characters (e.g. €, |, >=). Unknown characters would otherwise become
-    <unk>, which the model fills with an unrelated source word.
+    Protected:
+    - HTML/XML tags and comments (each tag on its own, so text between them is still translated),
+    - inline code (``code`` and `code`), excluding GNU/LaTeX quotation pairs,
+    - URLs and email addresses,
+    - ASCII underscore identifiers (e.g. my_variable_name, 24.6.x_-_PR_morph-browser_125),
+    - and, when an is_unknown(char) function is given, any remaining contiguous runs of
+      characters the model cannot represent (e.g. €, |, >=, 🙂), protected individually so
+      surrounding words or unspaced sentences (such as Japanese) are still translated.
     """
 
     TAG = "{87719"
-    SPANS_REGEX = re.compile(r"<[^>]*>|``.+?``|`[^`\n]+`")
-    WORD_REGEX = re.compile(r"\S+")
-    # Punctuation around a word that stays outside its marker, so the model still sees it.
-    LEADING = "([\"'«“‘"
-    TRAILING = ".,;:!?)]\"'»”’"
+    # Strict HTML/XML tags and comments so comparison operators (< b, wait. When c >) are never matched.
+    # Attributes without a value (<input disabled>) are only accepted when they cannot be prose:
+    # next to a quoted attribute, HTML boolean attributes, or hyphenated names (data-toggle).
+    _ATTR_VALUE = r"\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+)"
+    _BOOLEAN_ATTR = (
+        r"(?i:allowfullscreen|async|autofocus|autoplay|checked|controls|default|defer|disabled|download"
+        r"|formnovalidate|hidden|inert|ismap|itemscope|loop|multiple|muted|nomodule|novalidate|nowrap|open"
+        r"|playsinline|readonly|required|reversed|selected)(?=[\s/>])"
+    )
+    HTML_TAG_REGEX = re.compile(
+        r"<!--.*?-->"
+        r"|<![A-Za-z\[][^<>]*>"  # <!DOCTYPE html>, <![CDATA[...]]>
+        r"|<\?[A-Za-z].*?\?>"
+        r"|<%.*?%>"
+        r"|<(?:(?:https?|ftp)://|mailto:)[^\s<>]+>|<[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+>"  # autolinks
+        r"|</[A-Za-z][A-Za-z0-9:_-]*\s*>"
+        r"|<[A-Za-z][A-Za-z0-9:_-]*(?=\s[^<>]*=\s*[\"'])(?:\s+[^\s\"'<>/=]+(?:" + _ATTR_VALUE + r")?)*\s*/?>"
+        r"|<[A-Za-z][A-Za-z0-9:_-]*(?:\s+(?:[A-Za-z_:][A-Za-z0-9:._-]*" + _ATTR_VALUE
+        + r"|" + _BOOLEAN_ATTR + r"|[A-Za-z]+-[A-Za-z0-9-]+(?=[\s/>])))*\s*/?>"
+    )
+    # Inline code spans: require non-whitespace right inside delimiters and non-ASCII-alnum
+    # right outside, so GNU (`Save' ... `Close') and LaTeX (``Hello'' ... ``World'') quotes
+    # are never paired across words.
+    CODE_REGEX = re.compile(
+        r"(?<![A-Za-z0-9`])``(?=\S)(?:[^`\n]|`(?!`))+(?<=\S)``(?![A-Za-z0-9`])"
+        r"|(?<![A-Za-z0-9`])`(?=\S)[^`\n]+(?<=\S)`(?![A-Za-z0-9`])"
+    )
+    URL_REGEX = re.compile(
+        r"(?:https?|ftp)://[^\s<>\"'«»“”‘’]+"
+        r"|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    )
+    EMAIL_REGEX = re.compile(
+        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9-])"
+    )
+    # ASCII identifier tokens containing at least one underscore and one ASCII letter/digit.
+    # Bounded by non-word checks so non-ASCII scripts (e.g. Japanese) are never matched.
+    IDENTIFIER_REGEX = re.compile(
+        r"(?<![^\W_])[A-Za-z0-9._:/-]*_[A-Za-z0-9._:/-]*(?![^\W_])"
+    )
+    _VERBATIM_REGEX = re.compile(
+        f"{HTML_TAG_REGEX.pattern}|{CODE_REGEX.pattern}|{URL_REGEX.pattern}|{EMAIL_REGEX.pattern}"
+    )
 
     def __init__(self, is_unknown=None, tag=None):
         self.is_unknown = is_unknown or (lambda char: False)
@@ -46,47 +88,105 @@ class PreserveMarkup():
     def _get_marker(self, pos):
         return self.tag + str(pos)
 
-    def _protected_spans(self, text):
-        spans = [m.span() for m in self.SPANS_REGEX.finditer(text)]
+    @staticmethod
+    def _trim_url_span(text, start, end):
+        while end > start:
+            ch = text[end - 1]
+            if ch in ".,;:!?\"'»”’":
+                end -= 1
+            elif ch == ")" and text[start:end].count(")") > text[start:end].count("("):
+                end -= 1
+            elif ch == "]" and text[start:end].count("]") > text[start:end].count("["):
+                end -= 1
+            else:
+                break
+        return start, end
 
-        # Words outside tags and code: blank those out first, keeping positions.
+    @classmethod
+    def verbatim_spans(cls, text):
+        """Return sorted non-overlapping (start, end) spans for tags, inline code, URLs, and emails."""
+        spans = []
+        for match in cls._VERBATIM_REGEX.finditer(text):
+            start, end = match.span()
+            matched = text[start:end]
+            if matched.startswith(("http://", "https://", "ftp://")):
+                start, end = cls._trim_url_span(text, start, end)
+            spans.append((start, end))
+        return spans
+
+    @classmethod
+    def split_verbatim(cls, text):
+        """Split text into alternating [non_verbatim, verbatim, non_verbatim, ...] segments."""
+        parts = []
+        last = 0
+        for start, end in cls.verbatim_spans(text):
+            parts.append(text[last:start])
+            parts.append(text[start:end])
+            last = end
+        parts.append(text[last:])
+        return parts
+
+    def _protected_spans(self, text):
+        spans = self.verbatim_spans(text)
+
+        # Blank out already-captured spans while preserving character positions.
         blanked = list(text)
         for start, end in spans:
             blanked[start:end] = " " * (end - start)
-        blanked = "".join(blanked)
+        blanked_str = "".join(blanked)
 
-        for word in self.WORD_REGEX.finditer(blanked):
-            start, end = word.span()
-            if not any(self.is_unknown(c) for c in text[start:end]):
-                continue
-            while start < end and text[start] in self.LEADING and not self.is_unknown(text[start]):
+        # Protect ASCII underscore identifiers (e.g. my_variable_name, 24.6.x_-_PR_morph-browser_125).
+        for match in self.IDENTIFIER_REGEX.finditer(blanked_str):
+            start, end = match.span()
+            while start < end and text[start] in ".:-":
                 start += 1
-            while end > start and text[end - 1] in self.TRAILING and not self.is_unknown(text[end - 1]):
+            while end > start and text[end - 1] in ".:-/":
                 end -= 1
             core = text[start:end]
-            if any(c.isalnum() for c in core):
+            if "_" in core and any(c.isascii() and c.isalnum() for c in core):
                 spans.append((start, end))
-                continue
-            # No letters or digits (e.g. "€", ">="): protect only the unknown characters.
-            pos = start
-            while pos < end:
-                if self.is_unknown(text[pos]):
-                    run = pos
-                    while run < end and self.is_unknown(text[run]):
-                        run += 1
-                    spans.append((pos, run))
-                    pos = run
-                else:
-                    pos += 1
+                blanked[start:end] = " " * (end - start)
+
+        # Protect remaining unknown non-letter, non-control characters individually (contiguous
+        # runs only), never expanding to surrounding words or splitting natural-language words
+        # on rare letters (e.g. rare Japanese kanji or foreign accented letters) or control chars.
+        def is_unknown_symbol(ch):
+            return not ch.isalpha() and unicodedata.category(ch)[0] != "C" and self.is_unknown(ch)
+
+        pos = 0
+        n = len(blanked)
+        while pos < n:
+            if is_unknown_symbol(blanked[pos]):
+                run = pos + 1
+                while run < n and (is_unknown_symbol(blanked[run]) or (
+                        # A zero-width joiner glues emoji into one (family, flags); do not split it.
+                        blanked[run] == "\u200d" and run + 1 < n and is_unknown_symbol(blanked[run + 1]))):
+                    run += 1
+                spans.append((pos, run))
+                pos = run
+            else:
+                pos += 1
 
         return sorted(spans)
+
+    def _next_marker_id(self, text, start_id):
+        marker_id = start_id
+        while True:
+            raw = self._get_marker(marker_id)
+            bare = raw.lstrip("{")
+            if raw not in text and bare not in text:
+                return marker_id
+            marker_id += 1
 
     def create_markers_in_string(self, text):
         markers = {}
         new_text = ""
         last = 0
-        for pos, (start, end) in enumerate(self._protected_spans(text)):
-            marker = self._get_marker(pos)
+        marker_id = 0
+        for start, end in self._protected_spans(text):
+            marker_id = self._next_marker_id(text, marker_id)
+            marker = self._get_marker(marker_id)
+            marker_id += 1
             if end < len(text) and text[end] != ' ':
                 marker = marker + ' '
             if start > 0 and text[start - 1] != ' ':
@@ -98,18 +198,52 @@ class PreserveMarkup():
 
         return markers, new_text + text[last:]
 
-    def get_back_markup(self, translated, markers):
+    def restore_markup(self, translated, markers):
+        """Restore markers and report (restored_text, missing_markers, duplicated_markers)."""
+        missing = []
+        duplicated = []
+
         # Highest numbers first, so that marker 1 does not match the start of marker 10.
         for marker in reversed(list(markers.keys())):
             markup = markers[marker]
+            candidates = [marker, marker.rstrip(), marker.lstrip(), marker.strip()]
+            if self.tag.startswith("{"):
+                # In case the model dropped { too, e.g. after [ in a Markdown link: [{877190 -> [877190
+                candidates.extend([marker.lstrip().lstrip("{"), marker.strip().lstrip("{")])
+            candidates = list(dict.fromkeys(candidates))
 
-            translated = translated.replace(marker, markup, 1)
-            # In case translate ate the spaces
-            translated = translated.replace(marker.rstrip(), markup, 1)
-            translated = translated.replace(marker.lstrip(), markup, 1)
-            translated = translated.replace(marker.strip(), markup, 1)
-            # In case it ate the { too, e.g. after [ in a Markdown link: [{877190 → [877190
-            translated = translated.replace(marker.lstrip().lstrip("{"), markup, 1)
-            translated = translated.replace(marker.strip().lstrip("{"), markup, 1)
+            replaced = False
+            for cand in candidates:
+                if cand not in translated:
+                    continue
+                suffix = r"(?!\d)" if cand and cand[-1].isdigit() else ""
+                pattern = re.compile(re.escape(cand) + suffix)
+                new_translated, count = pattern.subn(lambda _m: markup, translated, count=1)
+                if count:
+                    translated = new_translated
+                    replaced = True
+                    break
 
+            if not replaced:
+                missing.append(marker.strip())
+                continue
+
+            bare = marker.strip().lstrip("{")
+            if bare not in translated:
+                continue
+            dup_pattern = re.compile(
+                r"(?: \{?" + re.escape(bare) + r"(?!\d)|\{?" + re.escape(bare) + r"(?!\d) ?)"
+            )
+            if dup_pattern.search(translated):
+                duplicated.append(marker.strip())
+                translated = dup_pattern.sub("", translated)
+
+        return translated, missing, duplicated
+
+    def get_back_markup(self, translated, markers):
+        translated, missing, duplicated = self.restore_markup(translated, markers)
+        if missing:
+            logging.warning("PreserveMarkup: missing markers during restoration: %s", missing)
+        if duplicated:
+            logging.warning("PreserveMarkup: duplicated markers stripped during restoration: %s", duplicated)
         return translated

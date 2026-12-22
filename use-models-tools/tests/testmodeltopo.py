@@ -25,13 +25,22 @@ class TestModelToPo(unittest.TestCase):
 
     def test_clean_string_removes_accelerators(self):
         for text, expected in [("_File", "File"), ("&Open", "Open"), ("~Save", "Save"),
-                               ("Save _As...", "Save As..."), ("Sa&ve", "Save"), ("E~xit", "Exit")]:
+                               ("Save _As...", "Save As..."), ("Sa&ve", "Save"), ("E~xit", "Exit"),
+                               ("Pre_ferences", "Preferences"), ("S_ave All", "Save All"),
+                               ("Co_py", "Copy"), ("(_Cancel)", "(Cancel)"),
+                               ("<b>_Save</b>", "<b>Save</b>"),
+                               ("<a data_id=\"1\">_Open</a>", "<a data_id=\"1\">Open</a>"),
+                               ("<b>Pre_ferences</b>", "<b>Preferences</b>"),
+                               ("Save a_s...", "Save as..."),
+                               ("Select `_Save' and then click `_Close'.", "Select `Save' and then click `Close'.")]:
             self.assertEqual(expected, _clean_string(text), text)
 
     def test_clean_string_keeps_other_uses(self):
         for text in ["my_variable_name", "24.6.x_-_PR_morph-browser_125", "Tom & Jerry",
                      "Fish &amp; chips", "Rock&Roll&Blues", "Use ``_a_b`` here",
-                     "__init__", "_private_member", "AT&amp;T", "Area &sup2;", "&#x27;quoted&#39;"]:
+                     "__init__", "_private_member", "AT&amp;T", "Area &sup2;", "&#x27;quoted&#39;",
+                     "MAX_SIZE", "file_name.txt", "https://example.org/a_b",
+                     "Set foo_bar and baz_qux"]:
             self.assertEqual(text, _clean_string(text), text)
 
     def test_clean_string_skips_code_spans(self):

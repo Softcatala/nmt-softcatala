@@ -111,7 +111,7 @@ class TestPreserveMarkup(unittest.TestCase):
 
     def test_standalone_unknown_chars(self):
         protected, _ = self._protect("If x >= 3, it costs 20 € at 30 °C, a | b.")
-        self.assertEqual([">=", "€", "°C", "|"], protected)
+        self.assertEqual([">=", "€", "°", "|"], protected)
 
     def test_tags_keep_text_between_them(self):
         protected, marked = self._protect("Click <b>Save</b> to keep my_file.")
@@ -126,7 +126,8 @@ class TestPreserveMarkup(unittest.TestCase):
     def test_get_back_markup_brace_removed_by_ctranslator(self):
         preserve = PreserveMarkup(lambda c: c == "_")
         markers, text = preserve.create_markers_in_string("See ([link](https://example.org/a_b)) now")
-        # The model returns "See ([877190 )) now": it drops both the space and the {.
+        # The model drops both the space and the {: "See ([link](877190 )) now".
+        self.assertIn("link", text)
         restored = preserve.get_back_markup(text.replace(" {", ""), markers)
         self.assertEqual("See ([link](https://example.org/a_b)) now", restored)
 
@@ -139,6 +140,158 @@ class TestPreserveMarkup(unittest.TestCase):
         preserve_markup = PreserveMarkup(tag="87719")
         markers, text = preserve_markup.create_markers_in_string("<b>Hello</b>")
         self.assertEqual("877190 Hello 877191", text)
+
+    def test_japanese_unknown_char_does_not_freeze_sentence(self):
+        preserve = PreserveMarkup(lambda c: c == "🙂", tag="87719")
+        markers, marked = preserve.create_markers_in_string("こんにちは🙂元気ですか？")
+        self.assertEqual(["🙂"], list(markers.values()))
+        self.assertIn("こんにちは", marked)
+        self.assertIn("元気ですか？", marked)
+        self.assertEqual("Hola🙂Com estàs?", preserve.get_back_markup("Hola 877190 Com estàs?", markers))
+
+    def test_unknown_letters_do_not_split_words(self):
+        # Rare kanji or foreign accented letters must not split natural-language words with markers.
+        preserve = PreserveMarkup(lambda c: c in "彗á🙂", tag="87719")
+        markers, marked = preserve.create_markers_in_string("彗星とGalápagos🙂")
+        self.assertEqual(["🙂"], list(markers.values()))
+        self.assertIn("彗星とGalápagos", marked)
+
+    def test_control_chars_are_not_protected_with_markers(self):
+        # C1/control chars (e.g. \x97 mojibake in FLORES-200) should not produce numeric markers.
+        preserve = PreserveMarkup(lambda c: c in "\x97€", tag="87719")
+        markers, marked = preserve.create_markers_in_string("26 nominacions \x97 20 €")
+        self.assertEqual(["€"], list(markers.values()))
+        self.assertIn("\x97", marked)
+
+    def test_ordinary_word_with_unknown_symbol_protects_only_symbol(self):
+        preserve = PreserveMarkup(lambda c: c in "€🙂")
+        markers, marked = preserve.create_markers_in_string("Cost 20€ hello🙂")
+        self.assertEqual(["€", "🙂"], list(markers.values()))
+        self.assertIn("20", marked)
+        self.assertIn("hello", marked)
+
+    def test_marker_avoids_source_collision(self):
+        preserve = PreserveMarkup(tag="87719")
+        src = "番号 877190 は `make` です。"
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertEqual(["`make`"], list(markers.values()))
+        self.assertIn("877190", marked)
+        self.assertIn("877191", marked)
+        restored = preserve.get_back_markup("El número 877190 és 877191.", markers)
+        self.assertEqual("El número 877190 és `make`.", restored)
+
+    def test_marker_avoids_collision_with_brace_tag(self):
+        preserve = PreserveMarkup(tag="{87719")
+        src = "Code 877190 and 877191 in `make`."
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertIn("{877192", marked)
+        restored = preserve.get_back_markup("Codi 877190 i 877191 a {877192.", markers)
+        self.assertEqual("Codi 877190 i 877191 a `make`.", restored)
+
+    def test_restore_stops_after_first_match_and_reports_duplicates(self):
+        preserve = PreserveMarkup(tag="87719")
+        markers, _ = preserve.create_markers_in_string("Use `make` now.")
+        # Model hallucinated a duplicate marker 877190.
+        restored, missing, duplicated = preserve.restore_markup("Useu 877190 ara 877190.", markers)
+        self.assertEqual("Useu `make` ara.", restored)
+        self.assertEqual([], missing)
+        self.assertEqual(["877190"], duplicated)
+
+    def test_restore_reports_missing_marker(self):
+        preserve = PreserveMarkup(tag="87719")
+        markers, _ = preserve.create_markers_in_string("Use `make` now.")
+        restored, missing, duplicated = preserve.restore_markup("Useu ara.", markers)
+        self.assertEqual("Useu ara.", restored)
+        self.assertEqual(["877190"], missing)
+        self.assertEqual([], duplicated)
+
+    def test_restore_does_not_partially_match_higher_marker_id(self):
+        preserve = PreserveMarkup(tag="87719")
+        text = " ".join(f"`c{i}`" for i in range(11))
+        markers, marked = preserve.create_markers_in_string(text)
+        # Drop marker 1 and leave marker 10 unconsumed only by checking normal restoration first,
+        # then simulate marker 10 remaining intact while marker 1 is missing.
+        simulated = marked.replace("877191 ", "MISSING ", 1)
+        # Marker 10 must restore to `c10`, and marker 1 must be reported missing (not match 8771910).
+        restored, missing, duplicated = preserve.restore_markup(simulated, markers)
+        self.assertIn("`c10`", restored)
+        self.assertEqual(["877191"], missing)
+        self.assertEqual([], duplicated)
+
+    def test_restore_handles_backslashes_in_markup(self):
+        preserve = PreserveMarkup(lambda c: c == "\\", tag="87719")
+        src = r"Path `C:\1\name` here."
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertEqual(src, preserve.get_back_markup(marked, markers))
+
+    def test_comparison_operators_not_matched_as_html(self):
+        preserve = PreserveMarkup(lambda c: c in "<>")
+        src = "If a < b, wait. When c > d, stop."
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertEqual(["<", ">"], list(markers.values()))
+        self.assertIn("wait.", marked)
+        self.assertIn("When c", marked)
+
+    def test_comparison_operators_without_spaces_not_matched_as_html(self):
+        preserve = PreserveMarkup(lambda c: c in "<>")
+        src = "If a<b and c>d, stop."
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertEqual(["<", ">"], list(markers.values()))
+        self.assertIn("and c", marked)
+
+    def test_gnu_and_latex_quotes_not_matched_as_code(self):
+        preserve = PreserveMarkup(lambda c: c == "`")
+        src = "Select `Save' and then click `Close'."
+        markers, marked = preserve.create_markers_in_string(src)
+        self.assertEqual(["`", "`"], list(markers.values()))
+        self.assertIn("and then click", marked)
+        self.assertIn("Save'", marked)
+        self.assertIn("Close'", marked)
+
+        latex = "``Hello'' and ``World''."
+        markers, marked = preserve.create_markers_in_string(latex)
+        self.assertEqual(["``", "``"], list(markers.values()))
+        self.assertIn("Hello'' and", marked)
+
+        mixed = "Use `Save' and `make`."
+        markers, marked = preserve.create_markers_in_string(mixed)
+        self.assertEqual(["`", "`make`"], list(markers.values()))
+        self.assertIn("Save' and", marked)
+
+    def test_urls_and_balanced_parens(self):
+        protected, marked = self._protect(
+            "See (https://example.org/a_b) and https://en.wikipedia.org/wiki/Foo_(bar)."
+        )
+        self.assertEqual(["https://example.org/a_b", "https://en.wikipedia.org/wiki/Foo_(bar)"], protected)
+        self.assertIn("(", marked)
+        self.assertTrue(marked.endswith("."))
+
+    def test_japanese_adjacent_code_span(self):
+        preserve = PreserveMarkup(tag="87719")
+        markers, marked = preserve.create_markers_in_string("番号は`make`です。")
+        self.assertEqual(["`make`"], list(markers.values()))
+        self.assertIn("番号は", marked)
+        self.assertIn("です。", marked)
+
+    def test_tags_with_valueless_attributes(self):
+        for tag in ['<input type="checkbox" checked>', '<button disabled>', '<option value="1" selected>',
+                    '<script async src="a.js">', '<INPUT DISABLED/>', '<div data-toggle>', '<p v-if="a > b" hidden>',
+                    '<button @click="go()" :class="x">', '<!DOCTYPE html>', '<?xml version="1.0"?>',
+                    '<%= name %>', '<https://example.org/a_b>', '<john_doe@example.org>']:
+            with self.subTest(tag=tag):
+                protected, _ = self._protect(f"Use {tag} here.")
+                self.assertEqual([tag], protected)
+
+    def test_prose_between_comparison_operators_is_not_a_tag(self):
+        for text in ["when a <b and c> d", "a<b and c>d", 'if a <b or "c" > d']:
+            with self.subTest(text=text):
+                self.assertEqual([], PreserveMarkup.verbatim_spans(text))
+
+    def test_joined_emoji_stay_whole(self):
+        family = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+        preserve_markup = PreserveMarkup(lambda char: ord(char) > 0x1F000)
+        markers, _ = preserve_markup.create_markers_in_string(f"The family {family} is happy.")
+        self.assertEqual([family], list(markers.values()))
 
 if __name__ == '__main__':
     unittest.main()

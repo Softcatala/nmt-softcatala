@@ -27,6 +27,7 @@ import os
 from optparse import OptionParser
 import logging
 from .ctranslate import CTranslate
+from .preservemarkup import PreserveMarkup
 
 def init_logging(del_logs):
     logfile = 'model-to-po.log'
@@ -41,23 +42,43 @@ def init_logging(del_logs):
 
 # HTML entities (&amp; &sup2; &#39; &#x27;) contain & but are not accelerators.
 NOT_ENTITY = r"(?!(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#[xX][0-9a-fA-F]+);)"
-# A UI accelerator starts a word (_File, &Open, ~Save). A leading _ counts only before a word
-# with no further _, so identifiers such as __init__ or _private_member are kept.
-ACCELERATOR_REGEX = re.compile(r"(?:^|(?<=\s))(?:~(?=\w)|_(?=[^\W_]+(?!\w))|&" + NOT_ENTITY + r"(?=\w))")
-# KDE/Qt and LibreOffice also put & or ~ inside a word (Sa&ve, E~xit).
-MID_WORD_ACCELERATOR_REGEX = re.compile(r"(?<=[^\W\d_])(?:~|&" + NOT_ENTITY + r")(?=[^\W\d_])")
-CODE_REGEX = re.compile(r"(``.+?``|`[^`\n]+`)")
+# A UI accelerator starts a word (_File, &Open, ~Save), possibly after opening punctuation
+# such as (_Cancel) or after an HTML tag (already separated by PreserveMarkup.split_verbatim).
+# A leading _ counts only before a word with no further _, so __init__ and _private_member stay intact.
+ACCELERATOR_REGEX = re.compile(
+    r"(?:^|(?<=[\s(\[\"'«`]))(?:~(?=\w)|_(?=[^\W_]+(?!\w))|&" + NOT_ENTITY + r"(?=\w))"
+)
+# KDE/Qt and LibreOffice put & or ~ inside a word (Sa&ve, E~xit).
+MID_WORD_AMP_TILDE_REGEX = re.compile(r"(?<=[^\W\d_])(?:~|&" + NOT_ENTITY + r")(?=[^\W\d_])")
+# GTK puts _ inside a word (Pre_ferences, S_ave All, Co_py, Save a_s...). Match only a purely
+# alphabetic token not adjacent to dots/paths/hyphens, and skip ALL_CAPS constants (MAX_SIZE).
+MID_WORD_UNDERSCORE_REGEX = re.compile(
+    r"(?<!\w)(?<!\w\.)(?<![/\\:-])([^\W\d_]+)_([^\W\d_]+)(?!\w)(?!\.\w)(?![/\\:-])"
+)
 
 
 def _clean_string(result):
-    # Only accelerators are removed: _ & ~ inside words (my_variable, 24.6.x_-_PR) and inside
-    # inline code are kept, since documentation strings need them.
-    parts = CODE_REGEX.split(result)
+    # Only accelerators are removed: tags, inline code, URLs, emails, multi-underscore
+    # identifiers (my_variable_name, 24.6.x_-_PR) and HTML entities are kept intact.
+    parts = PreserveMarkup.split_verbatim(result)
+
     for i in range(0, len(parts), 2):
         parts[i] = ACCELERATOR_REGEX.sub('', parts[i])
-        # Only when it's the single one: an accelerator appears once per string.
-        if len(MID_WORD_ACCELERATOR_REGEX.findall(parts[i])) == 1:
-            parts[i] = MID_WORD_ACCELERATOR_REGEX.sub('', parts[i])
+
+    # Mid-word accelerators appear at most once per UI string.
+    if sum(len(MID_WORD_AMP_TILDE_REGEX.findall(parts[i])) for i in range(0, len(parts), 2)) == 1:
+        for i in range(0, len(parts), 2):
+            parts[i] = MID_WORD_AMP_TILDE_REGEX.sub('', parts[i])
+
+    # Strip a single mid-word GTK underscore only when the non-verbatim text contains one _ total
+    # and the token is not an ALL_CAPS constant.
+    if sum(parts[i].count('_') for i in range(0, len(parts), 2)) == 1:
+        for i in range(0, len(parts), 2):
+            parts[i] = MID_WORD_UNDERSCORE_REGEX.sub(
+                lambda m: m.group(0) if m.group(0).isupper() else m.group(1) + m.group(2),
+                parts[i],
+            )
+
     return ''.join(parts).strip()
 
 

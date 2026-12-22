@@ -98,6 +98,12 @@ class TestCTranslate(unittest.TestCase):
         self.assertEqual("Run ``printf '¡Hola!¿'`` and <a title=\"¿Qué?\">this</a>!",
                          ctranslate._normalize_input_string(text))
 
+    def test_normalize_input_string_removes_soft_hyphens_outside_verbatim(self):
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator = CTranslate2Mock())
+        text = "Co\u00adoperate with ``co\u00adop`` and <b>re\u00adload</b>."
+        self.assertEqual("Cooperate with ``co\u00adop`` and <b>reload</b>.",
+                         ctranslate._normalize_input_string(text))
+
     def test_join_split_spans(self):
         ctranslate = CTranslate("tests/data/", "eng-cat", translator = CTranslate2Mock())
         text = "Run ``echo Hello. Goodbye world`` now. Then stop."
@@ -105,6 +111,14 @@ class TestCTranslate(unittest.TestCase):
         self.assertEqual(text, "".join(sentences))
         sentences, translate = ctranslate._join_split_spans(text, sentences, translate)
         self.assertEqual(["Run ``echo Hello. Goodbye world`` now.", " ", "Then stop."], sentences)
+        self.assertEqual([True, False, True], translate)
+
+    def test_join_split_spans_does_not_merge_comparison_operators(self):
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator = CTranslate2Mock())
+        text = "If a < b, wait. When c > d, stop."
+        sentences, translate = TextTokenizer().tokenize(text, "English")
+        sentences, translate = ctranslate._join_split_spans(text, sentences, translate)
+        self.assertEqual(["If a < b, wait.", " ", "When c > d, stop."], sentences)
         self.assertEqual([True, False, True], translate)
 
     def test_marker_uses_known_chars(self):
@@ -117,6 +131,33 @@ class TestCTranslate(unittest.TestCase):
         text = "Run ``make_all`` as user@example.com."
         self.assertEqual(text, ctranslate.translate_parallel(text))
 
+    def test_translate_parallel_avoids_marker_collision_and_gnu_quotes(self):
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator = CTranslate2Mock())
+        for text in [
+            "Number 877190 is `make`.",
+            "If a < b, wait. When c > d, stop.",
+            "Select `Save' and then click `Close'.",
+        ]:
+            self.assertEqual(text, ctranslate.translate_parallel(text))
+
+    def test_translate_batch_falls_back_when_marker_corrupted(self):
+        class CorruptingMock:
+            def translate_batch(self, source, **kwargs):
+                out = []
+                for tokens in source:
+                    joined = "".join(tokens)
+                    if "877190" in joined:
+                        # Simulate model mangling marker into repeated digits.
+                        out.append([{"tokens": ["▁Watch", "▁out", "▁8771909090"]}])
+                    else:
+                        out.append([{"tokens": ["▁Watch", "▁out"]}])
+                return out
+
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=CorruptingMock())
+        translated = ctranslate.translate_parallel("Watch out €")
+        self.assertNotIn("87719", translated)
+        self.assertEqual("Watch out", translated)
+
     def test_languages(self):
         ctranslate = CTranslate("tests/data/", "cat-eng", translator = CTranslate2Mock())
 
@@ -125,6 +166,15 @@ class TestCTranslate(unittest.TestCase):
         self.assertEqual('Catalan', ctranslate._get_sentence_tokenizer_language("oci-eng"))
         self.assertEqual('Danish', ctranslate._get_sentence_tokenizer_language("swe-eng"))
         self.assertEqual('Generic', ctranslate._get_sentence_tokenizer_language("xxx-xxx"))
+
+    def test_normalize_input_string_backtick_as_apostrophe(self):
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator = CTranslate2Mock())
+        # Unlike the deployed models, the one in tests/data knows the backtick.
+        ctranslate.tokenizer.is_unknown = lambda char: char in "`´"
+        self.assertEqual("Don't stop, it isn't \"it's\".",
+                         ctranslate._normalize_input_string('Don`t stop, it isn´t "it`s".'))
+        for text in ["Run `make install` now.", "Several `make`s ran.", "Select `Save' and ``Close''."]:
+            self.assertEqual(text, ctranslate._normalize_input_string(text))
 
 if __name__ == '__main__':
     unittest.main()
