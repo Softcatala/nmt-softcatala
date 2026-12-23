@@ -209,7 +209,9 @@ class PreserveMarkup():
             while end > start and text[end - 1] in ".:-/":
                 end -= 1
             core = text[start:end]
-            if "_" in core and any(c.isascii() and c.isalnum() for c in core):
+            # An _ only at the edges is emphasis (_very important_), whose words are translated.
+            stripped = core.strip("_")
+            if any(c.isascii() and c.isalnum() for c in stripped) and ("_" in stripped or core.startswith("__")):
                 spans.append((start, end))
                 blanked[start:end] = " " * (end - start)
 
@@ -268,41 +270,35 @@ class PreserveMarkup():
         """Restore markers and report (restored_text, missing_markers, duplicated_markers)."""
         missing = []
         duplicated = []
+        has_brace = self.tag.startswith("{")
+        brace_prefix = r"\{?" if has_brace else ""
 
         # Highest numbers first, so that marker 1 does not match the start of marker 10.
         for marker in reversed(list(markers.keys())):
-            markup = markers[marker]
-            candidates = [marker, marker.rstrip(), marker.lstrip(), marker.strip()]
-            if self.tag.startswith("{"):
-                # In case the model dropped { too, e.g. after [ in a Markdown link: [{877190 -> [877190
-                candidates.extend([marker.lstrip().lstrip("{"), marker.strip().lstrip("{")])
-            candidates = list(dict.fromkeys(candidates))
-
-            replaced = False
-            for cand in candidates:
-                if cand not in translated:
-                    continue
-                suffix = r"(?!\d)" if cand and cand[-1].isdigit() else ""
-                pattern = re.compile(re.escape(cand) + suffix)
-                new_translated, count = pattern.subn(lambda _m: markup, translated, count=1)
-                if count:
-                    translated = new_translated
-                    replaced = True
-                    break
-
-            if not replaced:
+            bare_str = marker.strip().lstrip("{") if has_brace else marker.strip()
+            if bare_str not in translated:
                 missing.append(marker.strip())
                 continue
 
-            bare = marker.strip().lstrip("{")
-            if bare not in translated:
-                continue
-            dup_pattern = re.compile(
-                r"(?: \{?" + re.escape(bare) + r"(?!\d)|\{?" + re.escape(bare) + r"(?!\d) ?)"
-            )
-            if dup_pattern.search(translated):
-                duplicated.append(marker.strip())
-                translated = dup_pattern.sub("", translated)
+            markup = markers[marker]
+            idx = translated.find(marker)
+            if idx != -1 and (not marker[-1].isdigit() or idx + len(marker) == len(translated)
+                              or not translated[idx + len(marker)].isdigit()):
+                translated = translated[:idx] + markup + translated[idx + len(marker):]
+            else:
+                # The model may drop the { or the spaces added around the marker.
+                bare = brace_prefix + re.escape(bare_str) + r"(?!\d)"
+                pattern = (" ?" if marker[0] == " " else "") + bare + (" ?" if marker[-1] == " " else "")
+                translated, count = re.subn(pattern, lambda _m: markup, translated, count=1)
+                if not count:
+                    missing.append(marker.strip())
+                    continue
+
+            if bare_str in translated:
+                bare = brace_prefix + re.escape(bare_str) + r"(?!\d)"
+                translated, count = re.subn(f" {bare}|{bare} ?", "", translated)
+                if count:
+                    duplicated.append(marker.strip())
 
         return translated, missing, duplicated
 

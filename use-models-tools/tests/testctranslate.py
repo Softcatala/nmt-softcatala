@@ -213,8 +213,52 @@ class TestCTranslate(unittest.TestCase):
         mock = RecordingMock()
         ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
         self.assertEqual("<b>Desa</b>", ctranslate.translate_parallel("<b>Save</b>"))
-        self.assertEqual(["Save"], mock.source)
         self.assertEqual("<br/>", ctranslate.translate_parallel("<br/>"))
+        self.assertEqual(["Save"], mock.source)
+
+    def test_has_corrupted_marker(self):
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=object())
+        for translated, source, corrupted in [
+                ("és de {87–90 500 francs", "es de 5 500 francs", True), ("Mireu 8771909090", "Watch €", True),
+                ("Costa 87 euros", "It costs 87 €", False), ("Codi 719", "Code 719 €", False)]:
+            with self.subTest(translated=translated):
+                self.assertEqual(corrupted, ctranslate._has_corrupted_marker(translated, source))
+
+    def test_translate_batch_retries_only_corrupted_sentences(self):
+        class CorruptSecondMock:
+            def __init__(self):
+                self.calls = []
+
+            def translate_batch(self, source, **kwargs):
+                texts = ["".join(tokens).replace("▁", " ").strip() for tokens in source]
+                self.calls.append((texts, kwargs))
+                # The first sentence loses its marker cleanly; the second gets mangled digits.
+                return [[{"tokens": ["▁" + text.replace("One {877190", "One").replace("Two {877190", "Two 8771909090")]}]
+                        for text in texts]
+
+        mock = CorruptSecondMock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        self.assertEqual(["One", "Two `b`", "Three `c`"], ctranslate._translate_batch(["One `a`", "Two `b`", "Three `c`"]))
+        self.assertEqual(2, len(mock.calls))
+        self.assertEqual(1, len(mock.calls[1][0]))
+        self.assertEqual(mock.calls[0][1], mock.calls[1][1])
+
+    def test_translate_batch_structured_retry_keeps_code_when_symbol_corrupted(self):
+        class CorruptSymbolMock:
+            def __init__(self):
+                self.calls = []
+
+            def translate_batch(self, source, **kwargs):
+                texts = ["".join(tokens).replace("▁", " ").strip() for tokens in source]
+                self.calls.append(texts)
+                # First pass has two markers (`make` + €); corrupt marker 1 (€).
+                return [[{"tokens": ["▁" + text.replace("{877191", "87719191")]}] for text in texts]
+
+        mock = CorruptSymbolMock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        self.assertEqual(["Run `make` for 20 €"], ctranslate._translate_batch(["Run `make` for 20 €"]))
+        self.assertEqual(2, len(mock.calls))
+        self.assertEqual(["Run {877190 for 20 €"], mock.calls[1])
 
 if __name__ == '__main__':
     unittest.main()

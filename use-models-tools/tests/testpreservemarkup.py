@@ -319,5 +319,30 @@ class TestPreserveMarkup(unittest.TestCase):
                 self.assertEqual(expected, PreserveMarkup.peel_edge_tags(text))
                 self.assertEqual(text, "".join(PreserveMarkup.peel_edge_tags(text)))
 
+    def test_emphasis_is_not_an_identifier(self):
+        for text, protected in [("a _very important_ text", []), ("_read_ it", []), ("fill ____ in", []),
+                                ("separator __-__ here", []), ("separator __/_ here", []),
+                                ("the user_id field", ["user_id"]), ("call __init__ first", ["__init__"]),
+                                ("use _private_member here", ["_private_member"]),
+                                ("get 24.6.x_-_PR_morph-browser_125", ["24.6.x_-_PR_morph-browser_125"])]:
+            with self.subTest(text=text):
+                markers, _ = PreserveMarkup().create_markers_in_string(text)
+                self.assertEqual(protected, list(markers.values()))
+
+    def test_restore_when_model_changes_marker_spacing(self):
+        preserve = PreserveMarkup()
+        markers, marked = preserve.create_markers_in_string("(`a`)")
+        self.assertEqual("( {877190 )", marked)
+        for translated in ["( {877190 )", "({877190 )", "( {877190)", "({877190)", "( 877190 )", "(877190)"]:
+            with self.subTest(translated=translated):
+                self.assertEqual(("(`a`)", [], []), preserve.restore_markup(translated, markers))
+
+    def test_restore_keeps_literal_brace_when_tag_has_no_brace(self):
+        preserve = PreserveMarkup(tag="87719")
+        markers, marked = preserve.create_markers_in_string("{<b>hi</b>}")
+        self.assertEqual("{ 877190 hi 877191 }", marked)
+        self.assertEqual(("{<b>hi</b>}", [], []),
+                         preserve.restore_markup("{877190 hi 877191 }", markers))
+
 if __name__ == '__main__':
     unittest.main()
