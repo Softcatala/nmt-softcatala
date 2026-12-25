@@ -19,20 +19,44 @@
 # Free Software Foundation, Inc., 59 Temple Place - Suite 330,
 # Boston, MA 02111-1307, USA.
 
+import os
 import re
 import string
+import threading
+import unicodedata
 from abc import ABC, abstractmethod
 
+
+def _is_punctuation(char):
+    return char in string.punctuation or unicodedata.category(char).startswith("P")
+
+
+def _strip_edge_punctuation(word):
+    start = 0
+    end = len(word)
+    while start < end and _is_punctuation(word[start]):
+        start += 1
+    while end > start and _is_punctuation(word[end - 1]):
+        end -= 1
+    return word[start:end]
+
+
 class GenderBiasTermsLoader:
-    _cached_terms = None
+    _cached_terms = {}
+    _cache_lock = threading.Lock()
 
     @classmethod
     def load_terms(cls, file_path):
-        if cls._cached_terms is None:
-            with open(file_path, "r") as fp:
-                cls._cached_terms = {line.strip() for line in fp if line.strip()}
+        key = os.path.abspath(file_path)
+        if key not in cls._cached_terms:
+            with cls._cache_lock:
+                if key not in cls._cached_terms:
+                    with open(file_path, "r", encoding="utf-8") as fp:
+                        cls._cached_terms[key] = {
+                            line.strip().lower() for line in fp if line.strip()
+                        }
 
-        return cls._cached_terms
+        return cls._cached_terms[key]
 
 class GenderBiasDetectionFactory:
     @staticmethod
@@ -55,6 +79,7 @@ class GenderBiasBase():
         pass
 
 class GenderBiasDetection(GenderBiasBase):
+    _PUNCT_TRANSLATOR = str.maketrans("", "", string.punctuation)
 
     def __init__(self, terms_file_path="eng-gender-bias-terms.txt"):
         self.terms = GenderBiasTermsLoader.load_terms(terms_file_path)
@@ -62,9 +87,10 @@ class GenderBiasDetection(GenderBiasBase):
     def _compute(self, sentence):
         words = set()
 
-        translator = str.maketrans("", "", string.punctuation)
         for word in sentence.split():
-            word = word.translate(translator).lower()
+            word = _strip_edge_punctuation(
+                word.translate(self._PUNCT_TRANSLATOR)
+            ).lower()
             if word in self.terms and word not in words:
                 words.add(word)
 
@@ -92,70 +118,87 @@ class GenderBiasDetectionBasque(GenderBiasBase):
                 node = node.children[char]
             node.label = label
 
-        def has_prefix(self, word):
-            # Careful, it just checks the first prefix.
-            # Perhaps it is not a good idea : do that later
+        def get_prefixes(self, word):
             node = self.root
             prefix = ""
+            prefixes = []
             for char in word:
                 if char in node.children:
                     node = node.children[char]
                     prefix = prefix + char
                     if node.label:
-                        return prefix, node.label
+                        prefixes.append((prefix, node.label))
                 else:
                     break
-            return False
+            return prefixes
+
+        def has_prefix(self, word):
+            prefixes = self.get_prefixes(word)
+            return prefixes[0] if prefixes else False
+
+    _cached_data = {}
+    _cache_lock = threading.Lock()
 
     def __init__(self, terms = "eus-gender-bias-terms.tsv", regexs = "eus-gender-regex.tsv"):
         self.words = list()
         self.terms = terms
         self.regexs = regexs
 
-        self.prefixlist = self.Trie()
-        self.suffixlist = dict()
-        self.load_data(self.prefixlist)
-        self.load_regexes(self.suffixlist)
+        cache_key = (os.path.abspath(terms), os.path.abspath(regexs))
+        if cache_key not in self._cached_data:
+            with self._cache_lock:
+                if cache_key not in self._cached_data:
+                    prefixlist = self.Trie()
+                    suffixlist = dict()
+                    self.load_data(prefixlist)
+                    self.load_regexes(suffixlist)
+                    self._cached_data[cache_key] = (prefixlist, suffixlist)
+
+        self.prefixlist, self.suffixlist = self._cached_data[cache_key]
 
     def load_data(self, prefixlist):
-        with open(self.terms, "r") as fp:
-            cnt = 0
+        with open(self.terms, "r", encoding="utf-8") as fp:
             for line in fp:
-                word, label = line.strip().split("\t")
-                prefixlist.insert(word, label)
-                cnt += 1
+                line = line.strip()
+                if not line:
+                    continue
+                word, label = line.split("\t")
+                prefixlist.insert(word.lower(), label)
 
     #  read regular expressions in a dictionary
     #  and compile them
     def load_regexes(self, suffixlist):
-        with open(self.regexs, "r") as fp:
-            cnt = 0
+        with open(self.regexs, "r", encoding="utf-8") as fp:
             for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
                 try:
-                    label, regex = line.strip().split("\t")
-                except Exception as error:
-                    print("Error reading suffix regex line starting " + line[:30] + "...")
-                    exit()
+                    label, regex = line.split("\t")
+                except ValueError as error:
+                    raise ValueError(
+                        "Error reading suffix regex line starting " + line[:30] + "..."
+                    ) from error
                 try:
-                    suffixlist[label] = re.compile(
-                        regex
-                    )  # we will compile later for efficiency
-                    cnt += 1
-                except Exception as error:
-                    print("Found an error in the regex for suffix " + label + ":")
-                    print(error)
-            
+                    suffixlist[label] = re.compile(regex)
+                except re.error as error:
+                    raise ValueError(
+                        "Found an error in the regex for suffix "
+                        + label
+                        + ": "
+                        + str(error)
+                    ) from error
+
     def _compute(self, sentence):
-        # remove all punctuation using the string library        
         words = list()
-        translator = str.maketrans("", "", string.punctuation)
         for word in sentence.split():
-            word = word.translate(translator).lower()
-            result = self.prefixlist.has_prefix(word)
-            if result and word not in words:
-                prefix, label = result
-                suffix = word[len(prefix) :]  # get suffix
+            word = _strip_edge_punctuation(word).lower()
+            if not word or word in words:
+                continue
+            for prefix, label in self.prefixlist.get_prefixes(word):
+                suffix = word[len(prefix):]
                 if self.suffixlist[label].fullmatch(suffix):
                     words.append(word)
+                    break
 
         return words
