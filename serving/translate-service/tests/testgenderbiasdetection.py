@@ -19,6 +19,7 @@
 
 import unittest
 import os
+import tempfile
 from genderbiasdetection import (
     GenderBiasDetection,
     GenderBiasDetectionFactory,
@@ -81,6 +82,67 @@ class TestGenderBiasDetectionBasque(unittest.TestCase):
             detector.get_words(sentence),
         )
 
+    def test_bias_longer_prefix_match(self):
+        detector = GenderBiasDetectionBasque(terms=self.terms_file, regexs=self.regexs)
+        self.assertEqual(
+            ["sukaldariburu", "sukaldariburua", "sukaldariburuak", "sukaldariak"],
+            detector.get_words(
+                "Sukaldariburu hori eta sukaldariburua, sukaldariburuak eta sukaldariak."
+            ),
+        )
+
+    def test_bias_hyphenated_terms(self):
+        detector = GenderBiasDetectionBasque(terms=self.terms_file, regexs=self.regexs)
+        self.assertEqual(
+            ["auto-gidaria", "berri-biltzaileak", "ile-apaintzalea"],
+            detector.get_words(
+                "Auto-gidaria, berri-biltzaileak eta ile-apaintzalea etorri dira."
+            ),
+        )
+
+    def test_bias_unicode_punctuation(self):
+        detector = GenderBiasDetectionBasque(terms=self.terms_file, regexs=self.regexs)
+        self.assertEqual(
+            ["abokatuak", "sailburuak", "auto-gidaria"],
+            detector.get_words("«Abokatuak», —sailburuak— eta “auto-gidaria”."),
+        )
+
+    def test_basque_data_cached(self):
+        detector1 = GenderBiasDetectionBasque(terms=self.terms_file, regexs=self.regexs)
+        detector2 = GenderBiasDetectionBasque(terms=self.terms_file, regexs=self.regexs)
+        self.assertIs(detector1.prefixlist, detector2.prefixlist)
+        self.assertIs(detector1.suffixlist, detector2.suffixlist)
+
+        prod_terms = os.path.join(
+            os.path.dirname(os.path.realpath(__file__)),
+            "..",
+            "eus-gender-bias-terms.tsv",
+        )
+        detector_prod = GenderBiasDetectionBasque(terms=prod_terms, regexs=self.regexs)
+        self.assertIsNot(detector1.prefixlist, detector_prod.prefixlist)
+        self.assertEqual(["politikaria"], detector_prod.get_words("politikaria"))
+        self.assertEqual([], detector1.get_words("politikaria"))
+
+    def test_invalid_regex_file_raises_value_error(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".tsv", delete=False) as fp:
+            fp.write("MALFORMED_LINE_WITHOUT_TAB\n")
+            bad_regex_file = fp.name
+        try:
+            with self.assertRaises(ValueError):
+                GenderBiasDetectionBasque(terms=self.terms_file, regexs=bad_regex_file)
+        finally:
+            os.remove(bad_regex_file)
+
+    def test_invalid_regex_pattern_raises_value_error(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".tsv", delete=False) as fp:
+            fp.write("BOK\t[unclosed\n")
+            bad_regex_file = fp.name
+        try:
+            with self.assertRaises(ValueError):
+                GenderBiasDetectionBasque(terms=self.terms_file, regexs=bad_regex_file)
+        finally:
+            os.remove(bad_regex_file)
+
 
 class TestGenderBiasDetection(unittest.TestCase):
 
@@ -106,6 +168,37 @@ class TestGenderBiasDetection(unittest.TestCase):
             {"accountant", "administrator"},
             bias.get_words("You are an administrator or an accountant."),
         )
+
+    def test_bias_uppercase_terms(self):
+        prod_terms = os.path.join(
+            os.path.dirname(os.path.realpath(__file__)),
+            "..",
+            "eng-gender-bias-terms.txt",
+        )
+        bias = GenderBiasDetection(prod_terms)
+        self.assertEqual(
+            {"ceo", "ceos"},
+            bias.get_words("The CEO spoke with the other CEOs."),
+        )
+
+    def test_bias_unicode_punctuation(self):
+        bias = GenderBiasDetection(self.terms_file)
+        self.assertEqual(
+            {"accountant", "administrator"},
+            bias.get_words("You are an «accountant» and “administrator”."),
+        )
+
+    def test_terms_loader_cache_isolated_by_path(self):
+        prod_terms = os.path.join(
+            os.path.dirname(os.path.realpath(__file__)),
+            "..",
+            "eng-gender-bias-terms.txt",
+        )
+        prod_detector = GenderBiasDetection(prod_terms)
+        test_detector = GenderBiasDetection(self.terms_file)
+
+        self.assertEqual({"teacher"}, prod_detector.get_words("You are a teacher."))
+        self.assertEqual(set(), test_detector.get_words("You are a teacher."))
 
 if __name__ == "__main__":
     unittest.main()
