@@ -38,6 +38,22 @@ class CTranslate():
     LANGUAGE_MATCH = "([a-z]{3})-([a-z]{3})"
     TOKENIZER_SUBDIR = "tokenizer"
     TOKENIZER_FILE = "sp_m.model"
+    # Replacements for typographic characters a model cannot represent, applied only when unknown.
+    UNKNOWN_CHAR_REPLACEMENTS = {
+        '’': "'", '‘': "'", '‚': "'", '‛': "'", '′': "'",
+        '“': '"', '”': '"', '„': '"', '‟': '"', '″': '"',
+        '«': '"', '»': '"', '‹': "'", '›': "'",
+        '—': '-', '–': '-', '‐': '-', '‑': '-', '‒': '-', '―': '-', '−': '-',
+        '…': '...',
+        '¿': '', '¡': '',
+    }
+    # Backtick or acute accent typed as an apostrophe (Don`t, l´hora): only inside a plain
+    # alphabetic word, so `make`s, foo_bar`baz and a/b`c are not affected.
+    APOSTROPHE_REGEX = re.compile(
+        r"(?<![^\s(\[\"'«])([^\W\d_]+)([`´])(?=[^\W\d_]+(?![^\s\])\"'».,;:!?-]))"
+    )
+    # Markers for protected text; the first one made only of characters the model knows is used.
+    MARKER_CANDIDATES = ["{87719", "87719"]
 
     def __init__(self, models_path, model_name, translator = None):
 
@@ -48,6 +64,8 @@ class CTranslate():
 
         self.tokenizer = SentencePieceTokenizer(tokenizer_path)
         self.tokenizer_language = self._get_sentence_tokenizer_language(model_name)
+        self.marker = next((m for m in self.MARKER_CANDIDATES
+                            if not any(self.tokenizer.is_unknown(c) for c in m)), self.MARKER_CANDIDATES[-1])
 
         print(f"device: {self.device}, inter_threads: {self.inter_threads}, intra_threads: {self.intra_threads}, beam_size {self.beam_size}, use_vmap {self.use_vmap}")
 
@@ -110,15 +128,43 @@ class CTranslate():
     def _normalize_input_string(self, result):
         result = unicodedata.normalize('NFC', result)
 
-        if (self.model_name[:3] == "cat"):
-            mapping = {
-                        '’' : '\'',
-            }
+        mapping = {char: replacement for char, replacement in self.UNKNOWN_CHAR_REPLACEMENTS.items()
+                   if char in result and self.tokenizer.is_unknown(char)}
+        if '\u00ad' in result:
+            mapping['\u00ad'] = ''
+        if self.model_name[:3] == "cat":
+            mapping['’'] = '\''
 
-            for char in mapping.keys():
-                result = result.replace(char, mapping[char])
+        if not mapping and '`' not in result and '´' not in result:
+            return result
 
-        return result
+        # Tags, inline code, URLs and emails are restored verbatim, so leave them untouched.
+        parts = PreserveMarkup.split_verbatim(result)
+        for i in range(0, len(parts), 2):
+            for char, replacement in mapping.items():
+                parts[i] = parts[i].replace(char, replacement)
+            parts[i] = self.APOSTROPHE_REGEX.sub(
+                lambda m: m.group(1) + "'" if self.tokenizer.is_unknown(m.group(2)) else m.group(0), parts[i])
+
+        return "".join(parts)
+
+    def _join_split_spans(self, text, sentences, translate):
+        # The SRX rules can split inside a tag, inline code (``echo Hi. Bye``), URL or email,
+        # so its pieces would be translated separately; rejoin them into one sentence.
+        inside = set()
+        for start, end in PreserveMarkup.verbatim_spans(text):
+            inside.update(range(start + 1, end))
+
+        joined, flags, pos = [], [], 0
+        for sentence, flag in zip(sentences, translate):
+            if joined and pos in inside:
+                joined[-1] += sentence
+                flags[-1] = True
+            else:
+                joined.append(sentence)
+                flags.append(flag)
+            pos += len(sentence)
+        return joined, flags
 
     def translate_parallel(self, text):
 
@@ -127,6 +173,7 @@ class CTranslate():
         # Split sentences
         tokenizer = TextTokenizer()
         sentences, translate = tokenizer.tokenize(text, self.tokenizer_language)
+        sentences, translate = self._join_split_spans(text, sentences, translate)
         input_batch = sentences
 
         num_sentences = len(sentences)
@@ -150,31 +197,70 @@ class CTranslate():
         return translated
 
 
+    def _run_model(self, texts):
+        result = self.translator.translate_batch([self.tokenizer.tokenize(text) for text in texts],
+                                                 return_scores=False, replace_unknowns=True,
+                                                 beam_size=self.beam_size, use_vmap=self.use_vmap)
+        return [self.tokenizer.detokenize(hypotheses[0]['tokens']) for hypotheses in result]
+
+    def _has_corrupted_marker(self, translated, source):
+        """True if translated contains a mangled fragment of our marker (8771909090, {87–90)."""
+        stem = self.marker.lstrip("{")
+        for frag in (stem, "8719", "719", "{87"):
+            if frag in translated and frag not in source:
+                return True
+        return False
+
     '''
         Translates asking CTranslate to batch / parallelize
     '''
     def _translate_batch(self, input_batch):
 
-        batch_input_tokenized = []
-        batch_input_markers = []
+        preserve_markup = PreserveMarkup(self.tokenizer.is_unknown, self.marker)
 
-        preserve_markup = PreserveMarkup()
+        # Translate without the tags at the edges: the model often misplaces them or drops nearby words.
+        edges = [PreserveMarkup.peel_edge_tags(sentence) for sentence in input_batch]
+        cores = [core for _, core, _ in edges]
+        active = [pos for pos, core in enumerate(cores) if core.strip()]
+        batch_output = list(cores)
+        if not active:
+            return [lead + core + trail for lead, core, trail in edges]
 
-        num_sentences = len(input_batch)
-        for pos in range(0, num_sentences):
-            markers, text = preserve_markup.create_markers_in_string(input_batch[pos])
-            tokenized = self.tokenizer.tokenize(text)
-            batch_input_tokenized.append(tokenized)
-            batch_input_markers.append(markers)
+        marked = [preserve_markup.create_markers_in_string(cores[pos]) for pos in active]
+        structured_only = PreserveMarkup(is_unknown=None, tag=self.marker)
+        structured_retry = []
+        plain_retry = []
 
-        result = self.translator.translate_batch(batch_input_tokenized, return_scores=False, replace_unknowns=True,
-                                                 beam_size=self.beam_size, use_vmap=self.use_vmap)
+        for idx, translated in enumerate(self._run_model([text for _, text in marked])):
+            pos = active[idx]
+            markers = marked[idx][0]
+            translated, missing, duplicated = preserve_markup.restore_markup(translated, markers)
+            if duplicated:
+                logging.warning("PreserveMarkup: duplicated markers stripped during restoration: %s", duplicated)
+            if missing:
+                s_markers, s_text = structured_only.create_markers_in_string(cores[pos])
+                if s_markers != markers:
+                    logging.warning("PreserveMarkup: missing markers during restoration (%s); retrying without unknown-char markers", missing)
+                    structured_retry.append((pos, s_markers, s_text))
+                elif self._has_corrupted_marker(translated, cores[pos]):
+                    logging.warning("PreserveMarkup: corrupted marker digits in output (%s); retrying unmarked", missing)
+                    plain_retry.append(pos)
+                else:
+                    logging.warning("PreserveMarkup: missing markers during restoration (%s); keeping surviving markup", missing)
+            batch_output[pos] = translated
 
-        batch_output = []
-        for pos in range(0, num_sentences):
-            tokenized = result[pos][0]['tokens']
-            translated = self.tokenizer.detokenize(tokenized)
-            translated = preserve_markup.get_back_markup(translated, batch_input_markers[pos])
-            batch_output.append(translated)
+        if structured_retry:
+            for (pos, s_markers, _), detok in zip(structured_retry, self._run_model([s_text for _, _, s_text in structured_retry])):
+                restored, still_missing, still_dup = structured_only.restore_markup(detok, s_markers)
+                if still_dup:
+                    logging.warning("PreserveMarkup: duplicated markers stripped on retry: %s", still_dup)
+                if not still_missing or not self._has_corrupted_marker(restored, cores[pos]):
+                    batch_output[pos] = restored
+                elif s_markers:
+                    plain_retry.append(pos)
 
-        return batch_output
+        if plain_retry:
+            for pos, translated in zip(plain_retry, self._run_model([cores[pos] for pos in plain_retry])):
+                batch_output[pos] = translated
+
+        return [lead + translated + trail for (lead, _, trail), translated in zip(edges, batch_output)]
