@@ -344,5 +344,17 @@ class TestPreserveMarkup(unittest.TestCase):
         self.assertEqual(("{<b>hi</b>}", [], []),
                          preserve.restore_markup("{877190 hi 877191 }", markers))
 
+    def test_terminal_punctuation_skipped_only_for_bare_numeric_marker(self):
+        bare = PreserveMarkup(lambda c: c in "!?€", tag="87719")
+        markers, marked = bare.create_markers_in_string("Costs 20 €!")
+        self.assertEqual(["€"], list(markers.values()))
+        self.assertEqual("Costs 20 877190 !", marked)
+        self.assertEqual(({}, "Wait?!"), bare.create_markers_in_string("Wait?!"))
+
+        braced = PreserveMarkup(lambda c: c in "!?€", tag="{87719")
+        markers, marked = braced.create_markers_in_string("Costs 20 €!")
+        self.assertEqual(["€!"], list(markers.values()))
+        self.assertEqual("Costs 20 {877190", marked)
+
 if __name__ == '__main__':
     unittest.main()

@@ -218,7 +218,13 @@ class PreserveMarkup():
         # Protect remaining unknown non-letter, non-control characters individually (contiguous
         # runs only), never expanding to surrounding words or splitting natural-language words
         # on rare letters (e.g. rare Japanese kanji or foreign accented letters) or control chars.
+        # Skip sentence-terminal punctuation (!, ?) when the marker is purely numeric (e.g. 87719),
+        # since replacing final punctuation with bare digits perturbs clause decoding.
+        bare_numeric_tag = self.tag.isdigit()
+
         def is_unknown_symbol(ch):
+            if bare_numeric_tag and ch in "!?":
+                return False
             return not ch.isalpha() and unicodedata.category(ch)[0] != "C" and self.is_unknown(ch)
 
         pos = 0
