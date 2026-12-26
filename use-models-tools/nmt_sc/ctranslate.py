@@ -203,13 +203,27 @@ class CTranslate():
                                                  beam_size=self.beam_size, use_vmap=self.use_vmap)
         return [self.tokenizer.detokenize(hypotheses[0]['tokens']) for hypotheses in result]
 
+    _CORRUPTED_87_REGEX = re.compile(r"(?<!\d)87(?!\d)")
+
     def _has_corrupted_marker(self, translated, source):
-        """True if translated contains a mangled fragment of our marker (8771909090, {87–90)."""
+        """True if translated contains a mangled fragment of our marker (8771909090, 8771, {87–90, 87)."""
         stem = self.marker.lstrip("{")
-        for frag in (stem, "8719", "719", "{87"):
+        for frag in (stem, "8771", "8719", "719", "{87"):
             if frag in translated and frag not in source:
                 return True
+        if self._CORRUPTED_87_REGEX.search(translated) and "87" not in source:
+            return True
         return False
+
+    @staticmethod
+    def _has_translatable_text(text):
+        """False for blank text or text made solely of verbatim spans (URLs, emails, code, tags) and punctuation."""
+        if not text.strip():
+            return False
+        parts = PreserveMarkup.split_verbatim(text)
+        if len(parts) > 1 and not any(ch.isalnum() for i in range(0, len(parts), 2) for ch in parts[i]):
+            return False
+        return True
 
     '''
         Translates asking CTranslate to batch / parallelize
@@ -221,7 +235,7 @@ class CTranslate():
         # Translate without the tags at the edges: the model often misplaces them or drops nearby words.
         edges = [PreserveMarkup.peel_edge_tags(sentence) for sentence in input_batch]
         cores = [core for _, core, _ in edges]
-        active = [pos for pos, core in enumerate(cores) if core.strip()]
+        active = [pos for pos, core in enumerate(cores) if self._has_translatable_text(core)]
         batch_output = list(cores)
         if not active:
             return [lead + core + trail for lead, core, trail in edges]
@@ -237,13 +251,14 @@ class CTranslate():
             translated, missing, duplicated = preserve_markup.restore_markup(translated, markers)
             if duplicated:
                 logging.warning("PreserveMarkup: duplicated markers stripped during restoration: %s", duplicated)
-            if missing:
+            corrupted = bool(markers) and self._has_corrupted_marker(translated, cores[pos])
+            if missing or corrupted:
                 s_markers, s_text = structured_only.create_markers_in_string(cores[pos])
                 if s_markers != markers:
-                    logging.warning("PreserveMarkup: missing markers during restoration (%s); retrying without unknown-char markers", missing)
+                    logging.warning("PreserveMarkup: missing or corrupted markers during restoration (%s); retrying without unknown-char markers", missing)
                     structured_retry.append((pos, s_markers, s_text))
-                elif self._has_corrupted_marker(translated, cores[pos]):
-                    logging.warning("PreserveMarkup: corrupted marker digits in output (%s); retrying unmarked", missing)
+                elif corrupted or len(missing) == len(markers):
+                    logging.warning("PreserveMarkup: all or corrupted markers lost in output (%s); retrying unmarked", missing)
                     plain_retry.append(pos)
                 else:
                     logging.warning("PreserveMarkup: missing markers during restoration (%s); keeping surviving markup", missing)
@@ -254,7 +269,9 @@ class CTranslate():
                 restored, still_missing, still_dup = structured_only.restore_markup(detok, s_markers)
                 if still_dup:
                     logging.warning("PreserveMarkup: duplicated markers stripped on retry: %s", still_dup)
-                if not still_missing or not self._has_corrupted_marker(restored, cores[pos]):
+                still_corrupted = bool(s_markers) and self._has_corrupted_marker(restored, cores[pos])
+                all_missing = bool(s_markers) and len(still_missing) == len(s_markers)
+                if not still_corrupted and not all_missing:
                     batch_output[pos] = restored
                 elif s_markers:
                     plain_retry.append(pos)

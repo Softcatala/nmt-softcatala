@@ -219,8 +219,15 @@ class TestCTranslate(unittest.TestCase):
     def test_has_corrupted_marker(self):
         ctranslate = CTranslate("tests/data/", "eng-cat", translator=object())
         for translated, source, corrupted in [
-                ("és de {87–90 500 francs", "es de 5 500 francs", True), ("Mireu 8771909090", "Watch €", True),
-                ("Costa 87 euros", "It costs 87 €", False), ("Codi 719", "Code 719 €", False)]:
+                ("és de {87–90 500 francs", "es de 5 500 francs", True),
+                ("Mireu 8771909090", "Watch €", True),
+                ("Tampa Crisis 8771 Howard", "Tampa Crisis", True),
+                ("El * n 87 168", "* Nr. 168", True),
+                ("d87ku ´olla´", "dâku ´olla´", True),
+                ("87年(貞観9年)", "http://aclae.org/", True),
+                ("Costa 87 euros", "It costs 87 €", False),
+                ("Any '87", "Year 1987 €", False),
+                ("Codi 719", "Code 719 €", False)]:
             with self.subTest(translated=translated):
                 self.assertEqual(corrupted, ctranslate._has_corrupted_marker(translated, source))
 
@@ -232,16 +239,74 @@ class TestCTranslate(unittest.TestCase):
             def translate_batch(self, source, **kwargs):
                 texts = ["".join(tokens).replace("▁", " ").strip() for tokens in source]
                 self.calls.append((texts, kwargs))
-                # The first sentence loses its marker cleanly; the second gets mangled digits.
-                return [[{"tokens": ["▁" + text.replace("One {877190", "One").replace("Two {877190", "Two 8771909090")]}]
+                # First sentence loses one of two markers cleanly (one survives); second gets mangled digits.
+                return [[{"tokens": ["▁" + text.replace(" {877191", "").replace("Two {877190", "Two 8771909090")]}]
                         for text in texts]
 
         mock = CorruptSecondMock()
         ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
-        self.assertEqual(["One", "Two `b`", "Three `c`"], ctranslate._translate_batch(["One `a`", "Two `b`", "Three `c`"]))
+        self.assertEqual(["One `a`", "Two `b`", "Three `c`"], ctranslate._translate_batch(["One `a` `x`", "Two `b`", "Three `c`"]))
         self.assertEqual(2, len(mock.calls))
         self.assertEqual(1, len(mock.calls[1][0]))
         self.assertEqual(mock.calls[0][1], mock.calls[1][1])
+
+    def test_translate_batch_retries_unmarked_when_all_markers_dropped(self):
+        class DropSingleUrlMock:
+            def __init__(self):
+                self.calls = []
+
+            def translate_batch(self, source, **kwargs):
+                texts = ["".join(tokens).replace("▁", " ").strip() for tokens in source]
+                self.calls.append(texts)
+                # Drop the sole marker cleanly on pass 1; echo unmarked text on plain retry.
+                return [[{"tokens": ["▁" + text.replace(" at {877190", "")]}] for text in texts]
+
+        mock = DropSingleUrlMock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        self.assertEqual(["Available at https://example.com"],
+                         ctranslate._translate_batch(["Available at https://example.com"]))
+        self.assertEqual(2, len(mock.calls))
+        self.assertEqual(["Available at https://example.com"], mock.calls[1])
+
+    def test_translate_batch_skips_model_for_standalone_verbatim_spans(self):
+        class FailIfCalledMock:
+            def translate_batch(self, source, **kwargs):
+                raise AssertionError(f"translate_batch should not be called: {source}")
+
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=FailIfCalledMock())
+        for text in [
+                "http://aclae.org/",
+                "https://books.google.com/books?id=8aGfBwAAQBAJ.",
+                "<b>http://aclae.org/</b>",
+                "user@example.com",
+                "``git status``",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(text, ctranslate.translate_parallel(text))
+
+    def test_translate_batch_retries_when_87_leaks_without_missing_markers(self):
+        class Leak87Mock:
+            def __init__(self):
+                self.calls = []
+
+            def translate_batch(self, source, **kwargs):
+                texts = ["".join(tokens).replace("▁", " ").strip() for tokens in source]
+                self.calls.append(texts)
+                out = []
+                for text in texts:
+                    if "{877190" in text:
+                        out.append([{"tokens": ["▁" + text.replace("Nr.", "n 87")]}])
+                    else:
+                        out.append([{"tokens": ["▁" + text]}])
+                return out
+
+        mock = Leak87Mock()
+        ctranslate = CTranslate("tests/data/", "eng-cat", translator=mock)
+        # Force € to be an unknown-char marker while leaving Nr. untouched.
+        ctranslate.tokenizer.is_unknown = lambda ch: ch == "€"
+        self.assertEqual(["€ Nr. 168"], ctranslate._translate_batch(["€ Nr. 168"]))
+        self.assertEqual(2, len(mock.calls))
+        self.assertEqual(["€ Nr. 168"], mock.calls[1])
 
     def test_translate_batch_structured_retry_keeps_code_when_symbol_corrupted(self):
         class CorruptSymbolMock:
